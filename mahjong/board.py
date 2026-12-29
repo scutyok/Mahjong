@@ -1,6 +1,7 @@
 """Board state and the adjacency/removal rules."""
 
 import random
+from collections.abc import Callable
 from itertools import combinations
 
 from .layout import Position, turtle_layout
@@ -15,18 +16,54 @@ class Board:
         self.tiles = dict(tiles)
 
     @classmethod
-    def deal(cls, seed: int | None = None) -> "Board":
-        """Shuffle a full set onto the turtle layout.
+    def deal(cls, seed: int | None = None,
+             layout: Callable[[], list[Position]] = turtle_layout) -> "Board":
+        """Shuffle a full set onto the chosen layout.
 
         Args:
             seed: Optional seed that makes the deal reproducible.
+            layout: Factory returning the 144 positions for this board.
 
         Note:
             A random deal is not guaranteed to be winnable.
         """
         tiles = create_tile_set()
+        positions = layout()
+        if len(positions) != len(tiles) or len(set(positions)) != len(positions):
+            raise ValueError("A board layout must contain 144 unique positions.")
         random.Random(seed).shuffle(tiles)
-        return cls(dict(zip(turtle_layout(), tiles, strict=True)))
+        return cls(dict(zip(positions, tiles, strict=True)))
+
+    def reshuffle(self, seed: int | None = None) -> None:
+        """Shuffle remaining faces in place and ensure a legal move exists."""
+        free = self.free_positions()
+        if len(free) < 2:
+            raise ValueError("At least two free tiles are needed to reshuffle.")
+
+        matches = [
+            pair for pair in combinations(self.tiles.values(), 2)
+            if pair[0].matches(pair[1])
+        ]
+        if not matches:
+            raise ValueError("No matching tile pair remains to reshuffle.")
+
+        rng = random.Random(seed)
+        matching_tiles = rng.choice(matches)
+        matching_positions = rng.sample(free, 2)
+        reserved_uids = {tile.uid for tile in matching_tiles}
+        remaining_tiles = [
+            tile for tile in self.tiles.values()
+            if tile.uid not in reserved_uids
+        ]
+        remaining_positions = [
+            pos for pos in self.tiles if pos not in matching_positions
+        ]
+        rng.shuffle(remaining_tiles)
+        rng.shuffle(remaining_positions)
+
+        shuffled = dict(zip(matching_positions, matching_tiles, strict=True))
+        shuffled.update(zip(remaining_positions, remaining_tiles, strict=True))
+        self.tiles = shuffled
 
     def is_covered(self, pos: Position) -> bool:
         """Return True if a tile on a higher layer overlaps pos."""

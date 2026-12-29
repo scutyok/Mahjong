@@ -35,3 +35,42 @@ def turtle_layout() -> list[Position]:
             positions += _row(2 * row, first, last, z)
     positions.append(Position(13, 7, 4))
     return positions
+
+
+def four_winds_layout() -> list[Position]:
+    """Return four corner pavilions connected by a broad central cross."""
+    positions = []
+    for row in range(14):
+        for col in range(14):
+            in_cross = 5 <= col <= 8 or 5 <= row <= 8
+            in_pavilion = (
+                (col <= 3 and row <= 2)
+                or (col >= 10 and row <= 2)
+                or (col <= 3 and row >= 11)
+                or (col >= 10 and row >= 11)
+            )
+            if in_cross or in_pavilion:
+                positions.append(Position(2 * col, 2 * row, 0))
+    return positions
+
+
+def butterfly_layout() -> list[Position]:
+    """Return a symmetric butterfly layout with broad wings and a body."""
+    wings = [
+        Position(2 * col, 2 * row, 0)
+        for row in range(1, 11)
+        for col in (*range(0, 6), *range(10, 16))
+    ]
+    body = [
+        Position(2 * col, 2 * row, 0)
+        for row in range(4, 10)
+        for col in range(6, 10)
+    ]
+    return wings + body
+
+
+LAYOUTS = {
+    "Turtle": turtle_layout,
+    "Four Winds": four_winds_layout,
+    "Butterfly": butterfly_layout,
+}

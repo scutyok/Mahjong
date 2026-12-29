@@ -1,435 +1,843 @@
-"""Tkinter user interface."""
+"""OpenGL-backed Mahjong Solitaire interface."""
 
-import tkinter as tk
-from tkinter import font as tkfont
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import pyglet
+from PIL import Image, ImageDraw, ImageFont
+from pyglet import shapes
+from pyglet.graphics import Batch, Group
+from pyglet.image import AbstractImage, ImageData
+from pyglet.sprite import Sprite
+from pyglet.text import Label
+from pyglet.window import key, mouse
 
 from .board import Board
-from .layout import Position
+from .layout import LAYOUTS, Position
 from .tiles import Suit, Tile
 
 HALF_W, HALF_H, DEPTH = 24, 32, 5
-SUIT_NAMES = {Suit.DOTS: "DOTS", Suit.BAMBOO: "BAMBOO",
-              Suit.CHARACTERS: "CHARACTERS", Suit.FLOWER: "FLOWER",
-              Suit.SEASON: "SEASON"}
-FELT = "#14553f"
-GOLD = "#d7b45a"
-PALE_GOLD = "#f5dda0"
-INK = "#25372f"
+FACE_W, FACE_H, EDGE = 240, 320, 25
+ART_W, ART_H = FACE_W + EDGE, FACE_H + EDGE
+GOLD = (215, 180, 90)
+PALE_GOLD = (245, 221, 160)
+DARK = (23, 45, 55)
+FELT = (20, 85, 63)
+INK = (37, 55, 47)
+SUIT_NAMES = {
+    Suit.DOTS: "DOTS",
+    Suit.BAMBOO: "BAMBOO",
+    Suit.CHARACTERS: "CHARACTERS",
+    Suit.FLOWER: "FLOWER",
+    Suit.SEASON: "SEASON",
+}
+SUIT_COLORS = {
+    Suit.DOTS: (180, 66, 50),
+    Suit.BAMBOO: (40, 118, 74),
+    Suit.CHARACTERS: (40, 90, 138),
+    Suit.WIND: (49, 92, 131),
+    Suit.FLOWER: (154, 78, 113),
+    Suit.SEASON: (130, 113, 61),
+}
 
 
-def label(tile: Tile) -> str:
-    """Return the text printed on a tile face."""
+def _blend(start: tuple[int, int, int],
+           end: tuple[int, int, int], amount: float) -> tuple[int, int, int]:
+    return tuple(round(a + (b - a) * amount) for a, b in zip(start, end))
+
+
+def tile_caption(tile: Tile) -> str:
+    """Return the short title shown on a tile."""
     if tile.suit is Suit.WIND:
-        return ("East", "South", "West", "North")[tile.rank - 1]
+        return ("EAST", "SOUTH", "WEST", "NORTH")[tile.rank - 1]
     if tile.suit is Suit.DRAGON:
-        return ("Red", "Green", "White")[tile.rank - 1] + " Dragon"
-    return f"{tile.rank} {SUIT_NAMES[tile.suit].title()}"
+        return ("RED", "GREEN", "WHITE")[tile.rank - 1] + " DRAGON"
+    if tile.suit is Suit.FLOWER:
+        return ("PLUM", "ORCHID", "CHRYS", "BAM")[tile.rank - 1]
+    if tile.suit is Suit.SEASON:
+        return ("SPRING", "SUMMER", "AUTUMN", "WINTER")[tile.rank - 1]
+    return f"{tile.rank} {SUIT_NAMES[tile.suit]}"
 
 
-def _blend(top: str, bottom: str, amount: float) -> str:
-    """Interpolate between two hexadecimal colors."""
-    start = tuple(int(top[i:i + 2], 16) for i in (1, 3, 5))
-    end = tuple(int(bottom[i:i + 2], 16) for i in (1, 3, 5))
-    return "#" + "".join(
-        f"{round(a + (b - a) * amount):02x}" for a, b in zip(start, end)
-    )
+class App(pyglet.window.Window):
+    """Resizable OpenGL window with map selection and animated board play."""
 
-
-class App:
-    """Main window showing a layered, clickable board."""
-
-    def __init__(self, root: tk.Tk) -> None:
-        """Build the widgets and draw a new board."""
-        self.root = root
-        root.title("Mahjong Solitaire — Imperial Table")
-        root.geometry("1100x760")
-        root.minsize(700, 520)
-        root.configure(bg="#172d37")
-        self.canvas = tk.Canvas(root, bg="#172d37", highlightthickness=0)
-        self.canvas.pack(fill="both", expand=True)
-        self.board = Board.deal()
+    def __init__(self) -> None:
+        super().__init__(
+            width=1100,
+            height=760,
+            caption="Mahjong Solitaire — Imperial Table",
+            resizable=True,
+            vsync=True,
+        )
+        self.set_minimum_size(700, 520)
+        self.app_view = "menu"
+        self.map_name: str | None = None
+        self.board: Board | None = None
+        self.layout_positions: list[Position] = []
         self.selected: Position | None = None
-        self.fullscreen = False
-        self._font_cache: dict[tuple[str, int], tkfont.Font] = {}
-        self.canvas.bind("<Configure>", self._on_resize)
-        root.bind("<F11>", self.toggle_fullscreen)
-        root.bind("<Escape>", self.exit_fullscreen)
-        self.draw()
+        self.message = "Choose a map to begin."
+        self._is_fullscreen = False
+        self.hover_action: str | None = None
+        self._hitboxes: list[tuple[float, float, float, float, str, str | None]] = []
+        self._ui_batch = Batch()
+        self._ui_objects: list[object] = []
+        self._ui_needs_rebuild = True
+        self._font_cache: dict[tuple[str, int], ImageFont.ImageFont] = {}
+        self._tile_texture_cache: dict[
+            tuple[Suit, int, bool, bool], AbstractImage
+        ] = {}
+        self._preview_cache: dict[str, AbstractImage] = {}
+        self._tile_batch = Batch()
+        self._tile_sprites: dict[Position, Sprite] = {}
+        self._tile_rects: list[tuple[Position, float, float, float, float]] = []
+        self._base_tile_rects: dict[
+            Position, tuple[float, float, float, float, float, float]
+        ] = {}
+        self._removing: tuple[Position, Position] | None = None
+        self._animation_elapsed = 0.0
+        self._animation_duration = 0.28
+        self._animation_factor = 1.0
+        self._windowed_size = (self.width, self.height)
+        pyglet.clock.schedule_interval(self.update, 1 / 60)
+        self.invalid = True
 
-    def _on_resize(self, _event: tk.Event) -> None:
-        self.draw()
+    def on_resize(self, width: int, height: int) -> None:
+        super().on_resize(width, height)
+        if (not getattr(self, "_is_fullscreen", False)
+                and width > 0 and height > 0):
+            self._windowed_size = width, height
+        if self.board is not None:
+            self._rebuild_board_sprites()
+        self._ui_needs_rebuild = True
+        self.invalid = True
 
-    def draw(self) -> None:
-        """Redraw the interface and board to fit the current window."""
-        self.canvas.delete("all")
-        width = max(self.canvas.winfo_width(), 1)
-        height = max(self.canvas.winfo_height(), 1)
-        self._draw_chrome(width, height)
-        self._draw_board(width, height)
+    def on_draw(self) -> None:
+        self.clear()
+        if self._ui_needs_rebuild:
+            if self.app_view == "menu":
+                self._draw_menu()
+            else:
+                self._draw_game()
+            self._ui_needs_rebuild = False
+        self._ui_batch.draw()
+        if self.app_view == "game":
+            self._tile_batch.draw()
 
-    def _draw_chrome(self, width: int, height: int) -> None:
-        self.canvas.create_rectangle(0, 0, width, height, fill="#172d37",
-                                     outline="")
-        self._draw_gradient(0, 0, width, 86, ("#2d5966", "#183643"))
-        self.canvas.create_rectangle(0, 82, width, 87, fill="#101f27",
-                                     outline="")
-        self.canvas.create_line(0, 82, width, 82, fill=GOLD, width=2)
+    def on_close(self) -> None:
+        pyglet.clock.unschedule(self.update)
+        super().on_close()
 
-        self.canvas.create_rectangle(18, 15, 72, 69, fill="#10242d",
-                                     outline=GOLD, width=2)
-        self.canvas.create_rectangle(22, 19, 68, 65, fill="#d7b45a",
-                                     outline="#f6e3aa", width=2)
-        self.canvas.create_rectangle(27, 24, 63, 60, fill="#f7f0d9",
-                                     outline="#93783d", width=2)
-        self.canvas.create_oval(36, 33, 54, 51, fill="#176149",
-                                outline="#b63830", width=3)
-        self.canvas.create_text(45, 42, text="萬", fill="#f5dda0",
-                                font=("Arial", 12, "bold"))
-        self.canvas.create_text(86, 28, anchor="w", text="MAHJONG SOLITAIRE",
-                                fill="#fff3d0", font=("Georgia", 19, "bold"))
-        self.canvas.create_text(87, 54, anchor="w",
-                                text="THE IMPERIAL TURTLE  •  CLASSIC TABLE",
-                                fill="#d2c7a8", font=("Arial", 9, "bold"))
+    def _texture(self, image: Image.Image) -> AbstractImage:
+        rgba = image.convert("RGBA")
+        image_data = ImageData(
+            rgba.width,
+            rgba.height,
+            "RGBA",
+            rgba.tobytes(),
+            pitch=-rgba.width * 4,
+        )
+        return image_data.get_texture()
 
-        button_width = 142
-        button_x = width - button_width - 20
-        self._draw_button(button_x, 23, button_x + button_width, 62,
-                          "WINDOWED" if self.fullscreen else "FULL SCREEN",
-                          "fullscreen")
-        self.canvas.create_text(button_x - 12, 42, anchor="e", text="F11",
-                                fill="#b9c8c7", font=("Arial", 9, "bold"))
+    def _font(self, family: str, size: int) -> ImageFont.ImageFont:
+        key = family, size
+        if key not in self._font_cache:
+            file_name = {"Georgia": "georgiab.ttf", "Arial": "arialbd.ttf"}[family]
+            try:
+                self._font_cache[key] = ImageFont.truetype(file_name, size)
+            except OSError:
+                self._font_cache[key] = ImageFont.load_default(size=size)
+        return self._font_cache[key]
 
-        footer_top = height - 38
-        self.canvas.create_rectangle(0, footer_top, width, height,
-                                     fill="#10252d", outline="")
-        self.canvas.create_line(0, footer_top, width, footer_top,
-                                fill=GOLD, width=1)
-        remaining = len(self.board.tiles)
-        free = len(self.board.free_positions())
-        status = (f" TILES REMAINING  {remaining:03d}     "
-                  f"OPEN TILES  {free:02d}     "
-                  "SELECT A FREE TILE  •  F11 FULL SCREEN  •  ESC TO RESTORE")
-        self.canvas.create_text(18, footer_top + 19, anchor="w", text=status,
-                                fill="#d9d1b9", font=("Arial", 9, "bold"))
-        self.canvas.create_text(width - 18, footer_top + 19, anchor="e",
-                                text="IMPERIAL EDITION  /  2005",
-                                fill="#a8b9b3", font=("Arial", 8, "bold"))
+    def _fit_font(self, draw: ImageDraw.ImageDraw, text: str,
+                  family: str, size: int, max_width: int) -> ImageFont.ImageFont:
+        lines = text.splitlines() or [text]
+        for font_size in range(size, 8, -1):
+            font = self._font(family, font_size)
+            if max(
+                draw.textbbox((0, 0), line, font=font)[2]
+                - draw.textbbox((0, 0), line, font=font)[0]
+                for line in lines
+            ) <= max_width:
+                return font
+        return self._font(family, 9)
 
-    def _draw_gradient(self, left: int, top: int, right: int, bottom: int,
-                       colors: tuple[str, str]) -> None:
-        first = tuple(int(colors[0][i:i + 2], 16) for i in (1, 3, 5))
-        last = tuple(int(colors[1][i:i + 2], 16) for i in (1, 3, 5))
-        height = max(bottom - top, 1)
-        for y in range(top, bottom):
-            amount = (y - top) / height
-            color = "#" + "".join(
-                f"{round(a + (b - a) * amount):02x}"
-                for a, b in zip(first, last)
-            )
-            self.canvas.create_line(left, y, right, y, fill=color)
+    def _draw_centered(self, draw: ImageDraw.ImageDraw, text: str,
+                       center: tuple[int, int], font: ImageFont.ImageFont,
+                       fill: tuple[int, int, int]) -> None:
+        lines = text.splitlines() or [text]
+        heights = [
+            draw.textbbox((0, 0), line, font=font)[3]
+            - draw.textbbox((0, 0), line, font=font)[1]
+            for line in lines
+        ]
+        y = center[1] - sum(heights) / 2
+        for line, line_height in zip(lines, heights):
+            draw.text((center[0], y), line, font=font, fill=fill, anchor="mt")
+            y += line_height
 
-    def _draw_button(self, left: int, top: int, right: int, bottom: int,
-                     text: str, tag: str) -> None:
-        self.canvas.create_rectangle(left + 2, top + 3, right + 2, bottom + 3,
-                                     fill="#101d22", outline="", tags=tag)
-        self.canvas.create_rectangle(left, top, right, bottom, fill="#a18442",
-                                     outline="#f2dc9d", width=2, tags=tag)
-        self.canvas.create_rectangle(left + 4, top + 4, right - 4, bottom - 4,
-                                     fill="#385b5b", outline="#1c3639",
-                                     width=1, tags=tag)
-        self.canvas.create_line(left + 7, top + 6, right - 7, top + 6,
-                                fill="#789087", width=1, tags=tag)
-        self.canvas.create_text((left + right) / 2, (top + bottom) / 2,
-                                text=text, fill="#fff3d0",
-                                font=("Arial", 9, "bold"), tags=tag)
-        self.canvas.tag_bind(tag, "<Button-1>", self.toggle_fullscreen)
-        self.canvas.tag_bind(tag, "<Enter>",
-                             lambda _event: self.canvas.configure(cursor="hand2"))
-        self.canvas.tag_bind(tag, "<Leave>",
-                             lambda _event: self.canvas.configure(cursor=""))
+    def _tile_texture(self, tile: Tile, free: bool,
+                      selected: bool) -> AbstractImage:
+        cache_key = tile.suit, tile.rank, free, selected
+        if cache_key in self._tile_texture_cache:
+            return self._tile_texture_cache[cache_key]
 
-    def _draw_board(self, width: int, height: int) -> None:
-        left, top = 18, 96
-        right, bottom = width - 18, height - 48
-        self.canvas.create_rectangle(left + 4, top + 5, right + 4, bottom + 5,
-                                     fill="#0c1d22", outline="")
-        self.canvas.create_rectangle(left, top, right, bottom, fill="#8b713d",
-                                     outline="#ead28d", width=2)
-        self.canvas.create_rectangle(left + 5, top + 5, right - 5, bottom - 5,
-                                     fill="#102c31", outline="#433e2c", width=2)
-        felt_left, felt_top = left + 12, top + 12
-        felt_right, felt_bottom = right - 12, bottom - 12
-        self.canvas.create_rectangle(felt_left, felt_top, felt_right, felt_bottom,
-                                     fill=FELT, outline="#d4b45f", width=2)
-        for y in range(felt_top + 7, felt_bottom, 8):
-            self.canvas.create_line(felt_left + 2, y, felt_right - 2, y,
-                                    fill="#195b44")
-        self.canvas.create_rectangle(felt_left + 5, felt_top + 5,
-                                     felt_right - 5, felt_bottom - 5,
-                                     outline="#6d9b70", width=1)
-        self._draw_corner_ornaments(felt_left, felt_top, felt_right, felt_bottom)
-
-        area_width = max(felt_right - felt_left - 34, 1)
-        area_height = max(felt_bottom - felt_top - 24, 1)
-        scale = min(area_width / (30 * HALF_W),
-                    area_height / (16 * HALF_H), 1.35)
-        unit_w, unit_h = HALF_W * scale, HALF_H * scale
-        depth = DEPTH * scale
-        board_width, board_height = 30 * unit_w, 16 * unit_h
-        origin_x = felt_left + (felt_right - felt_left - board_width) / 2
-        origin_y = felt_top + (felt_bottom - felt_top - board_height) / 2
-        for layer in sorted({pos.z for pos in self.board.tiles}):
-            positions = sorted(
-                (pos for pos in self.board.tiles if pos.z == layer),
-                key=lambda pos: (pos.y, pos.x),
-            )
-            for pos in positions:
-                self._draw_tile(pos, origin_x, origin_y, unit_w, unit_h,
-                                depth, scale)
-
-    def _draw_corner_ornaments(self, left: int, top: int, right: int,
-                               bottom: int) -> None:
-        for x, y, dx, dy in ((left + 12, top + 12, 1, 1),
-                             (right - 12, top + 12, -1, 1),
-                             (left + 12, bottom - 12, 1, -1),
-                             (right - 12, bottom - 12, -1, -1)):
-            self.canvas.create_line(x, y, x + dx * 15, y, fill=PALE_GOLD,
-                                    width=2)
-            self.canvas.create_line(x, y, x, y + dy * 15, fill=PALE_GOLD,
-                                    width=2)
-            self.canvas.create_oval(x - 2, y - 2, x + 2, y + 2,
-                                    fill=GOLD, outline="")
-
-    def _draw_tile(self, pos: Position, origin_x: float, origin_y: float,
-                   unit_w: float, unit_h: float, depth: float,
-                   scale: float) -> None:
-        tile = self.board.tiles[pos]
-        x = origin_x + pos.x * unit_w - pos.z * depth
-        y = origin_y + pos.y * unit_h - pos.z * depth
-        tile_w, tile_h = 2 * unit_w, 2 * unit_h
-        right, bottom = x + tile_w, y + tile_h
-        free = self.board.is_free(pos)
-        if pos == self.selected:
-            top_shade, bottom_shade = "#fff6d8", "#dfad55"
-            border, side_shade = "#a93c2e", "#9c6c32"
+        image = Image.new("RGBA", (ART_W, ART_H), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(image)
+        if selected:
+            top, bottom = (255, 247, 215), (220, 164, 77)
+            border, side = (169, 60, 46), (151, 103, 46)
         elif free:
-            top_shade, bottom_shade = "#fffdf3", "#dfd0aa"
-            border, side_shade = "#a58a4d", "#8b7848"
+            top, bottom = (255, 253, 243), (219, 205, 167)
+            border, side = (163, 137, 76), (139, 120, 72)
         else:
-            top_shade, bottom_shade = "#d7d8d0", "#999c94"
-            border, side_shade = "#77766f", "#77756b"
-        tag = f"t{tile.uid}"
+            top, bottom = (216, 216, 207), (150, 153, 145)
+            border, side = (119, 118, 111), (111, 112, 105)
 
-        self.canvas.create_polygon(
-            x + depth, bottom, right, bottom, right + depth, bottom + depth,
-            x + depth, bottom + depth, fill="#403c2f", outline="#211f1a",
-            tags=tag)
-        self.canvas.create_polygon(
-            right, y + depth, right + depth, y + 2 * depth,
-            right + depth, bottom + depth, right, bottom,
-            fill=side_shade, outline="#554a32", tags=tag)
-        self.canvas.create_rectangle(x + 2, y + 3, right + 2, bottom + 3,
-                                     fill="#3f392c", outline="", tags=tag)
-        self.canvas.create_rectangle(x, y, right, bottom, fill=top_shade,
-                                     outline="", tags=tag)
-        for band in range(9):
-            band_top = y + tile_h * band / 9
-            band_bottom = y + tile_h * (band + 1) / 9
-            shade = _blend(top_shade, bottom_shade, band / 8)
-            self.canvas.create_rectangle(
-                x + 1, band_top, right - 1, band_bottom + 1,
-                fill=shade, outline="", tags=tag)
-        self.canvas.create_rectangle(x, y, right, bottom, fill="",
-                                     outline=border,
-                                     width=max(1, round(scale)), tags=tag)
-        inset = max(3, 4 * scale)
-        self.canvas.create_rectangle(x + inset, y + inset, right - inset,
-                                     bottom - inset, outline="#c9b982",
-                                     width=1, tags=tag)
-        gleam = "#fffef6" if free else "#e8e8df"
-        if pos == self.selected:
-            gleam = "#fff5d5"
-        self.canvas.create_line(x + inset + 2, y + inset + 1,
-                                right - inset - 2, y + inset + 1,
-                                fill=gleam, width=max(1, round(2 * scale)),
-                                tags=tag)
-        self.canvas.create_line(x + inset + 1, y + inset + 2,
-                                x + inset + 1, bottom - inset - 2,
-                                fill=gleam, width=max(1, round(scale)),
-                                tags=tag)
-        self.canvas.create_line(x + inset + 2, bottom - inset - 1,
-                                right - inset - 2, bottom - inset - 1,
-                                fill="#88764d" if free else "#696b64",
-                                width=max(1, round(scale)), tags=tag)
-        self.canvas.create_line(right - inset - 1, y + inset + 2,
-                                right - inset - 1, bottom - inset - 2,
-                                fill="#a39469" if free else "#777970",
-                                width=max(1, round(scale)), tags=tag)
-        if scale >= 0.68:
-            self._draw_face(tile, x, y, tile_w, tile_h, scale, free, tag)
-            nail = max(1, 1.5 * scale)
-            for nx, ny in ((x + 7 * scale, y + 7 * scale),
-                           (right - 7 * scale, y + 7 * scale),
-                           (x + 7 * scale, bottom - 7 * scale),
-                           (right - 7 * scale, bottom - 7 * scale)):
-                self.canvas.create_oval(nx - nail, ny - nail, nx + nail,
-                                        ny + nail, fill="#b59a5e",
-                                        outline="#8f7644", tags=tag)
-        else:
-            self.canvas.create_text(x + tile_w / 2, y + tile_h / 2,
-                                    text=str(tile.rank), fill=INK,
-                                    font=self._fitted_font(
-                                        str(tile.rank), "Arial",
-                                        max(7, round(10 * scale)),
-                                        tile_w - 8),
-                                    tags=tag)
-        self.canvas.tag_bind(tag, "<Button-1>",
-                             lambda _event, p=pos: self.click(p))
-        if free:
-            self.canvas.tag_bind(
-                tag, "<Enter>",
-                lambda _event: self.canvas.configure(cursor="hand2"))
-            self.canvas.tag_bind(
-                tag, "<Leave>",
-                lambda _event: self.canvas.configure(cursor=""))
+        draw.rounded_rectangle(
+            (7, 9, FACE_W + 8, FACE_H + 10),
+            radius=13,
+            fill=(20, 22, 17, 155),
+        )
+        draw.polygon(
+            ((0, FACE_H - 2), (FACE_W, FACE_H - 2),
+             (ART_W, ART_H), (EDGE, ART_H)),
+            fill=(61, 54, 38, 255),
+            outline=(35, 31, 23, 255),
+        )
+        for band in range(12):
+            y1 = FACE_H * band // 12
+            y2 = FACE_H * (band + 1) // 12
+            shade = _blend(side, (70, 62, 44), band / 11)
+            draw.polygon(
+                ((FACE_W - 1, y1), (ART_W, y1 + EDGE),
+                 (ART_W, y2 + EDGE), (FACE_W - 1, y2)),
+                fill=(*shade, 255),
+            )
+        draw.rounded_rectangle(
+            (0, 0, FACE_W - 1, FACE_H - 1),
+            radius=13,
+            fill=top,
+            outline=border,
+            width=5,
+        )
+        for band in range(1, 12):
+            y1 = FACE_H * band // 12
+            y2 = FACE_H * (band + 1) // 12
+            shade = _blend(top, bottom, band / 11)
+            draw.rectangle((5, y1, FACE_W - 5, y2), fill=shade)
+        draw.rounded_rectangle(
+            (8, 8, FACE_W - 9, FACE_H - 9),
+            radius=9,
+            outline=(201, 181, 131),
+            width=2,
+        )
+        gloss = (255, 255, 246) if free else (232, 232, 220)
+        if selected:
+            gloss = (255, 246, 213)
+        draw.line((17, 14, FACE_W - 17, 14), fill=gloss, width=4)
+        draw.line((14, 18, 14, FACE_H - 18), fill=gloss, width=2)
+        draw.line(
+            (18, FACE_H - 14, FACE_W - 18, FACE_H - 14),
+            fill=(117, 99, 64),
+            width=2,
+        )
+        for x, y in ((18, 18), (FACE_W - 18, 18),
+                     (18, FACE_H - 18), (FACE_W - 18, FACE_H - 18)):
+            draw.ellipse((x - 3, y - 3, x + 3, y + 3), fill=GOLD)
 
-    def _draw_face(self, tile: Tile, x: float, y: float, tile_w: float,
-                   tile_h: float, scale: float, free: bool, tag: str) -> None:
-        ink = "#25372f" if free else "#58594f"
-        accents = {
-            Suit.DOTS: "#b44232",
-            Suit.BAMBOO: "#28764a",
-            Suit.CHARACTERS: "#285a8a",
-            Suit.WIND: "#315c83",
-            Suit.FLOWER: "#9a4e71",
-            Suit.SEASON: "#82713d",
-        }
-        accent = (("#b44232", "#28764a", "#64665f")[tile.rank - 1]
-                  if tile.suit is Suit.DRAGON else accents[tile.suit])
-        mid_x = x + tile_w / 2
-        text_width = max(tile_w - 12 * scale, 1)
+        ink = INK if free else (54, 57, 52)
+        accent = SUIT_COLORS.get(tile.suit, (180, 66, 50))
+        if tile.suit is Suit.DRAGON:
+            accent = ((180, 66, 50), (40, 118, 74), (100, 102, 95))[
+                tile.rank - 1
+            ]
+        if not free:
+            accent = _blend(accent, (112, 112, 105), 0.45)
+
         if tile.suit in (Suit.DOTS, Suit.BAMBOO, Suit.CHARACTERS):
+            rank = str(tile.rank)
+            self._draw_centered(
+                draw, rank, (FACE_W // 2, 60),
+                self._fit_font(draw, rank, "Georgia", 76, FACE_W - 42),
+                accent,
+            )
             suit_name = {
                 Suit.DOTS: "DOTS",
-                Suit.BAMBOO: "BAMBOO",
-                Suit.CHARACTERS: "CHAR.",
+                Suit.BAMBOO: "BAM",
+                Suit.CHARACTERS: "CHAR",
             }[tile.suit]
-            self.canvas.create_text(
-                mid_x, y + tile_h * 0.20, text=str(tile.rank), fill=accent,
-                font=self._fitted_font(
-                    str(tile.rank), "Georgia", max(6, round(11 * scale)),
-                    text_width),
-                tags=tag)
-            self.canvas.create_text(
-                mid_x, y + tile_h * 0.41, text=suit_name,
-                fill=ink, font=self._fitted_font(
-                    suit_name, "Arial", max(4, round(6 * scale)), text_width),
-                tags=tag)
-            self._draw_suit_emblem(tile, mid_x, y + tile_h * 0.69, scale,
-                                   accent, tag)
+            self._draw_centered(
+                draw, suit_name, (FACE_W // 2, 132),
+                self._fit_font(draw, suit_name, "Arial", 70, FACE_W - 34),
+                ink,
+            )
+            self._draw_emblem(draw, tile, FACE_W // 2, 218, accent)
         else:
-            emblem_y = y + tile_h * 0.39
-            self.canvas.create_oval(mid_x - 12 * scale,
-                                    emblem_y - 12 * scale,
-                                    mid_x + 12 * scale,
-                                    emblem_y + 12 * scale,
-                                    fill="#f2e8ce", outline=accent,
-                                    width=max(1, round(scale)), tags=tag)
             if tile.suit is Suit.WIND:
                 emblem = ("E", "S", "W", "N")[tile.rank - 1]
             elif tile.suit is Suit.DRAGON:
-                emblem = ("中", "發", "白")[tile.rank - 1]
+                emblem = ("R", "G", "W")[tile.rank - 1]
             elif tile.suit is Suit.FLOWER:
-                emblem = "✿"
+                emblem = "*"
             else:
-                emblem = ("春", "夏", "秋", "冬")[tile.rank - 1]
-            self.canvas.create_text(
-                mid_x, emblem_y, text=emblem, fill=accent,
-                font=self._fitted_font(
-                    emblem, "Arial", max(6, round(10 * scale)), text_width),
-                tags=tag)
-            face_label = label(tile).upper()
+                emblem = ("SPR", "SUM", "AUT", "WIN")[tile.rank - 1]
+            draw.ellipse((61, 45, 179, 163), fill=(244, 235, 211),
+                         outline=accent, width=6)
+            self._draw_centered(
+                draw, emblem, (FACE_W // 2, 104),
+                self._fit_font(draw, emblem, "Georgia", 55, 100), accent,
+            )
+            caption = tile_caption(tile)
             if tile.suit is Suit.DRAGON:
-                face_label = face_label.replace(" ", "\n")
-            self.canvas.create_text(
-                mid_x, y + tile_h * 0.76, text=face_label,
-                fill=ink, font=self._fitted_font(
-                    face_label, "Arial", max(4, round(6 * scale)), text_width),
-                tags=tag)
+                caption = caption.replace(" ", "\n")
+            self._draw_centered(
+                draw, caption, (FACE_W // 2, 222),
+                self._fit_font(draw, caption, "Arial", 64, FACE_W - 28),
+                ink,
+            )
 
-    def _fitted_font(self, text: str, family: str, requested_size: int,
-                     width: float) -> tkfont.Font:
-        """Return the largest bold font size that keeps text inside a tile."""
-        lines = text.splitlines() or [text]
-        for size in range(max(requested_size, 4), 3, -1):
-            key = (family, size)
-            if key not in self._font_cache:
-                self._font_cache[key] = tkfont.Font(
-                    root=self.root, family=family, size=size, weight="bold")
-            font = self._font_cache[key]
-            if max(font.measure(line) for line in lines) <= width:
-                return font
-        key = (family, 4)
-        if key not in self._font_cache:
-            self._font_cache[key] = tkfont.Font(
-                root=self.root, family=family, size=4, weight="bold")
-        return self._font_cache[key]
+        self._tile_texture_cache[cache_key] = self._texture(image)
+        return self._tile_texture_cache[cache_key]
 
-    def _draw_suit_emblem(self, tile: Tile, cx: float, cy: float,
-                          scale: float, color: str, tag: str) -> None:
+    def _draw_emblem(self, draw: ImageDraw.ImageDraw, tile: Tile,
+                     cx: int, cy: int, color: tuple[int, int, int]) -> None:
         if tile.suit is Suit.DOTS:
-            count = tile.rank
-            positions = [
-                (col, row) for row in range(3) for col in range(3)
-            ]
-            for index in range(count):
-                col, row = positions[index]
-                px, py = cx + (col - 1) * 6 * scale, cy + (row - 1) * 6 * scale
-                radius = 1.7 * scale
-                self.canvas.create_oval(px - radius, py - radius,
-                                        px + radius, py + radius, fill=color,
-                                        outline="#f1d998", width=1, tags=tag)
+            for index in range(tile.rank):
+                col, row = index % 3, index // 3
+                x = cx + (col - 1) * 34
+                y = cy + (row - 1) * 34
+                draw.ellipse((x - 12, y - 12, x + 12, y + 12),
+                             fill=color, outline=(241, 217, 152), width=3)
         elif tile.suit is Suit.BAMBOO:
             for index in range(min(tile.rank, 4)):
-                px = cx + (index - 1.5) * 5 * scale
-                self.canvas.create_line(px, cy + 7 * scale, px, cy - 7 * scale,
-                                       fill=color, width=max(2, round(2 * scale)),
-                                       tags=tag)
-                self.canvas.create_line(px - 1.5 * scale, cy, px + 1.5 * scale,
-                                       cy, fill="#e8d8aa",
-                                       width=max(1, round(scale)), tags=tag)
+                x = cx + (index - 1.5) * 34
+                draw.line((x, cy - 42, x, cy + 42), fill=color, width=10)
+                draw.line((x - 8, cy, x + 8, cy), fill=(232, 216, 170),
+                          width=4)
         else:
-            self.canvas.create_oval(cx - 8 * scale, cy - 8 * scale,
-                                    cx + 8 * scale, cy + 8 * scale,
-                                    outline=color, width=max(1, round(scale)),
-                                    tags=tag)
-            self.canvas.create_text(
-                cx, cy, text="萬", fill=color,
-                font=("Arial", max(8, round(11 * scale)), "bold"), tags=tag)
+            draw.ellipse((cx - 45, cy - 45, cx + 45, cy + 45),
+                         outline=color, width=5)
+            self._draw_centered(
+                draw, "C", (cx, cy), self._font("Georgia", 47), color)
 
-    def click(self, pos: Position) -> None:
-        """Select or deselect a free tile."""
+    def _map_preview(self, name: str,
+                     factory: Callable[[], list[Position]]) -> AbstractImage:
+        if name in self._preview_cache:
+            return self._preview_cache[name]
+        width, height = 500, 190
+        image = Image.new("RGBA", (width, height), (17, 65, 51, 255))
+        draw = ImageDraw.Draw(image)
+        positions = factory()
+        projected = [
+            (pos.x * HALF_W - pos.z * DEPTH,
+             pos.y * HALF_H - pos.z * DEPTH, pos.z)
+            for pos in positions
+        ]
+        min_x = min(x for x, _, _ in projected)
+        min_y = min(y for _, y, _ in projected)
+        max_x = max(x + 2 * HALF_W + DEPTH for x, _, _ in projected)
+        max_y = max(y + 2 * HALF_H + DEPTH for _, y, _ in projected)
+        factor = min((width - 32) / (max_x - min_x),
+                     (height - 24) / (max_y - min_y), 0.65)
+        origin_x = (width - (max_x - min_x) * factor) / 2 - min_x * factor
+        origin_y = (height - (max_y - min_y) * factor) / 2 - min_y * factor
+        draw.rectangle((4, 4, width - 5, height - 5),
+                       outline=(177, 153, 94), width=2)
+        for pos, (world_x, world_y, _) in zip(positions, projected):
+            x = origin_x + world_x * factor
+            y = origin_y + world_y * factor
+            w, h = 2 * HALF_W * factor, 2 * HALF_H * factor
+            draw.rectangle((x + 2, y + 2, x + w + 2, y + h + 2),
+                           fill=(78, 65, 42))
+            draw.rectangle((x, y, x + w, y + h),
+                           fill=(244, 234, 204),
+                           outline=(159, 132, 72), width=1)
+        self._preview_cache[name] = self._texture(image)
+        return self._preview_cache[name]
+
+    def _draw_rect(self, batch: Batch, group: Group, x: float, top: float,
+                   width: float, height: float,
+                   color: tuple[int, int, int] | tuple[int, int, int, int]
+                   ) -> shapes.Rectangle:
+        rectangle = shapes.Rectangle(
+            x, self.height - top - height, width, height,
+            color=color, batch=batch, group=group,
+        )
+        self._ui_objects.append(rectangle)
+        return rectangle
+
+    def _draw_text(self, batch: Batch, group: Group, text: str,
+                   x: float, top: float, size: int,
+                   color: tuple[int, int, int] | tuple[int, int, int, int],
+                   *, anchor_x: str = "center",
+                   family: str = "Arial",
+                   weight: str = "normal") -> Label:
+        label = Label(
+            text,
+            x=x,
+            y=self.height - top,
+            anchor_x=anchor_x,
+            anchor_y="center",
+            font_name=family,
+            font_size=size,
+            weight=weight,
+            color=(*color, 255) if len(color) == 3 else color,
+            batch=batch,
+            group=group,
+        )
+        self._ui_objects.append(label)
+        return label
+
+    def _reset_ui(self) -> None:
+        for item in self._ui_objects:
+            item.delete()
+        self._ui_objects.clear()
+        self._ui_batch = Batch()
+
+    def _draw_button(self, batch: Batch, base: Group, text_group: Group,
+                     label: str, x: float, top: float, width: float,
+                     height: float, action: str,
+                     parameter: str | None = None) -> None:
+        hovered = self.hover_action == action
+        self._draw_rect(batch, base, x + 2, top + 3, width, height,
+                        (13, 29, 34))
+        self._draw_rect(batch, base, x, top, width, height,
+                        (190, 157, 76) if hovered else GOLD)
+        self._draw_rect(batch, base, x + 3, top + 3, width - 6, height - 6,
+                        (64, 98, 91) if hovered else (48, 80, 77))
+        self._draw_rect(batch, base, x + 7, top + 5, width - 14, 2,
+                        (128, 158, 142))
+        self._draw_text(batch, text_group, label, x + width / 2,
+                        top + height / 2, 10, (255, 243, 208),
+                        weight="bold")
+        self._hitboxes.append((x, top, x + width, top + height,
+                               action, parameter))
+
+    def _draw_header(self, batch: Batch, base: Group, text_group: Group,
+                     *, game: bool) -> None:
+        self._draw_rect(batch, base, 0, 0, self.width, self.height, DARK)
+        for y in range(86):
+            color = _blend((45, 89, 102), (24, 54, 67), y / 85)
+            self._draw_rect(batch, base, 0, y, self.width, 1, color)
+        self._draw_rect(batch, base, 0, 82, self.width, 5, (16, 31, 39))
+        self._draw_rect(batch, base, 0, 82, self.width, 2, GOLD)
+        self._draw_rect(batch, base, 18, 15, 54, 54, GOLD)
+        self._draw_rect(batch, base, 22, 19, 46, 46, (247, 240, 217))
+        self._draw_rect(batch, base, 28, 25, 34, 34, (23, 97, 73))
+        self._draw_text(batch, text_group, "M", 45, 42, 22,
+                        (245, 221, 160), family="Georgia", weight="bold")
+        self._draw_text(batch, text_group, "MAHJONG SOLITAIRE", 86, 28, 18,
+                        (255, 243, 208), anchor_x="left",
+                        family="Georgia", weight="bold")
+        subtitle = ("THE IMPERIAL TURTLE  •  CLASSIC TABLE" if not game
+                    else f"{(self.map_name or 'MAHJONG').upper()}  •  "
+                         "MATCH FREE PAIRS")
+        self._draw_text(batch, text_group, subtitle, 87, 54, 9,
+                        (210, 199, 168), anchor_x="left", weight="bold")
+
+    def _draw_menu(self) -> None:
+        self._reset_ui()
+        batch = self._ui_batch
+        base = Group(order=0)
+        preview_group = Group(order=1)
+        text_group = Group(order=2)
+        objects: list[object] = []
+        self._hitboxes = []
+        self._draw_header(batch, base, text_group, game=False)
+        self._draw_button(
+            batch, base, text_group,
+            "FULL SCREEN" if not self._is_fullscreen else "WINDOWED",
+            self.width - 162, 23, 142, 39, "fullscreen",
+        )
+        title_top = 137
+        objects.append(self._draw_text(
+            batch, text_group, "CHOOSE YOUR MAHJONG TABLE",
+            self.width / 2, title_top, 23, (255, 243, 208),
+            family="Georgia", weight="bold",
+        ))
+        objects.append(self._draw_text(
+            batch, text_group, "Three classic formations • 144 tiles each",
+            self.width / 2, title_top + 34, 12, (190, 205, 188),
+        ))
+
+        margin, gap = 22, 18
+        card_width = (self.width - 2 * margin - 2 * gap) / 3
+        card_top = 204
+        card_height = max(255, min(330, self.height - card_top - 28))
+        for index, (name, factory) in enumerate(LAYOUTS.items()):
+            left = margin + index * (card_width + gap)
+            hovered = self.hover_action == f"map:{name}"
+            fill = (37, 83, 72) if hovered else (29, 66, 60)
+            objects.append(self._draw_rect(
+                batch, base, left + 3, card_top + 4, card_width, card_height,
+                (11, 27, 30),
+            ))
+            objects.append(self._draw_rect(
+                batch, base, left, card_top, card_width, card_height,
+                (221, 190, 112) if hovered else (145, 120, 65),
+            ))
+            objects.append(self._draw_rect(
+                batch, base, left + 3, card_top + 3,
+                card_width - 6, card_height - 6, fill,
+            ))
+            objects.append(self._draw_rect(
+                batch, base, left + 8, card_top + 8,
+                card_width - 16, 34, (35, 72, 71),
+            ))
+            objects.append(self._draw_text(
+                batch, text_group, f"0{index + 1}  {name.upper()}",
+                left + card_width / 2, card_top + 25, 12,
+                (255, 240, 199), weight="bold",
+            ))
+
+            preview_top = card_top + 55
+            preview_width = card_width - 24
+            preview_height = min(146, card_height * 0.48)
+            objects.append(self._draw_rect(
+                batch, base, left + 12, preview_top, preview_width,
+                preview_height, (17, 65, 51),
+            ))
+            preview = Sprite(
+                self._map_preview(name, factory),
+                batch=batch,
+                group=preview_group,
+            )
+            preview.scale_x = preview_width / preview.width
+            preview.scale_y = preview_height / preview.height
+            preview.x = left + 12
+            preview.y = self.height - preview_top - preview_height
+            objects.append(preview)
+            self._ui_objects.append(preview)
+            objects.append(self._draw_text(
+                batch, text_group, "144 TILES  •  SELECT TO PLAY",
+                left + card_width / 2, preview_top + preview_height + 28, 9,
+                (211, 202, 171), weight="bold",
+            ))
+            button_top = card_top + card_height - 51
+            self._draw_button(
+                batch, base, text_group, "PLAY THIS MAP",
+                left + 16, button_top, card_width - 32, 36,
+                "start", name,
+            )
+            self._hitboxes.append((
+                left, card_top, left + card_width, card_top + card_height,
+                "start", name,
+            ))
+    def _board_geometry(self) -> tuple[float, float, float]:
+        positions = self.layout_positions
+        projected = [
+            (pos.x * HALF_W - pos.z * DEPTH,
+             pos.y * HALF_H - pos.z * DEPTH)
+            for pos in positions
+        ]
+        min_x = min(x for x, _ in projected)
+        min_y = min(y for _, y in projected)
+        max_x = max(x + 2 * HALF_W + DEPTH for x, _ in projected)
+        max_y = max(y + 2 * HALF_H + DEPTH for _, y in projected)
+        frame_left, frame_top = 18, 96
+        frame_right, frame_bottom = self.width - 18, self.height - 48
+        felt_left, felt_top = frame_left + 12, frame_top + 12
+        felt_right, felt_bottom = frame_right - 12, frame_bottom - 12
+        avail_width = max(felt_right - felt_left - 34, 1)
+        avail_height = max(felt_bottom - felt_top - 24, 1)
+        scale = min(
+            avail_width / (max_x - min_x),
+            avail_height / (max_y - min_y),
+            1.35,
+        )
+        origin_x = felt_left + (felt_right - felt_left
+                                - (max_x - min_x) * scale) / 2 - min_x * scale
+        origin_y = felt_top + (felt_bottom - felt_top
+                               - (max_y - min_y) * scale) / 2 - min_y * scale
+        return origin_x, origin_y, scale
+
+    def _rebuild_board_sprites(self) -> None:
+        if self.board is None:
+            return
+        for sprite in self._tile_sprites.values():
+            sprite.delete()
+        self._tile_sprites.clear()
+        self._tile_rects.clear()
+        self._base_tile_rects.clear()
+        self._tile_batch = Batch()
+        origin_x, origin_y, scale = self._board_geometry()
+        tile_w, tile_h = 2 * HALF_W * scale, 2 * HALF_H * scale
+        full_w = (2 * HALF_W + DEPTH) * scale
+        full_h = (2 * HALF_H + DEPTH) * scale
+        factor = self._animation_factor
+        for pos in sorted(self.board.tiles, key=lambda item: (
+                item.z, item.y, item.x)):
+            tile = self.board.tiles[pos]
+            is_free = self.board.is_free(pos)
+            is_selected = pos == self.selected
+            texture = self._tile_texture(tile, is_free, is_selected)
+            sprite = Sprite(
+                texture,
+                batch=self._tile_batch,
+                group=Group(order=pos.z * 10000 + pos.y * 100 + pos.x),
+            )
+            base_x = origin_x + (pos.x * HALF_W - pos.z * DEPTH) * scale
+            base_top = origin_y + (pos.y * HALF_H - pos.z * DEPTH) * scale
+            base_y = self.height - base_top - full_h
+            sx, sy = full_w / ART_W, full_h / ART_H
+            sprite.scale_x, sprite.scale_y = sx * factor, sy * factor
+            sprite.x = base_x + full_w * (1 - factor) / 2
+            sprite.y = base_y + full_h * (1 - factor) / 2
+            if self._removing is not None and pos in self._removing:
+                sprite.opacity = max(0, round(255 * factor))
+            self._tile_sprites[pos] = sprite
+            self._base_tile_rects[pos] = (
+                base_x, base_y, full_w, full_h, sx, sy)
+            self._tile_rects.append((pos, base_x, base_top, tile_w, tile_h))
+
+    def _draw_game(self) -> None:
+        self._reset_ui()
+        batch = self._ui_batch
+        base = Group(order=0)
+        text_group = Group(order=1)
+        objects: list[object] = []
+        self._hitboxes = []
+        self._draw_header(batch, base, text_group, game=True)
+        x = self.width - 20
+        for label, button_width, action in (
+            ("FULL SCREEN" if not self._is_fullscreen else "WINDOWED", 118, "fullscreen"),
+            ("MAP MENU", 104, "menu"),
+            ("RESHUFFLE", 116, "reshuffle"),
+        ):
+            x -= button_width
+            self._draw_button(batch, base, text_group, label, x, 23,
+                              button_width, 39, action)
+            x -= 10
+
+        frame_left, frame_top = 18, 96
+        frame_right, frame_bottom = self.width - 18, self.height - 48
+        objects.append(self._draw_rect(
+            batch, base, frame_left + 4, frame_top + 5,
+            frame_right - frame_left, frame_bottom - frame_top,
+            (12, 29, 34),
+        ))
+        objects.append(self._draw_rect(
+            batch, base, frame_left, frame_top,
+            frame_right - frame_left, frame_bottom - frame_top,
+            (139, 113, 61),
+        ))
+        objects.append(self._draw_rect(
+            batch, base, frame_left + 5, frame_top + 5,
+            frame_right - frame_left - 10, frame_bottom - frame_top - 10,
+            (16, 44, 49),
+        ))
+        felt_left, felt_top = frame_left + 12, frame_top + 12
+        felt_right, felt_bottom = frame_right - 12, frame_bottom - 12
+        objects.append(self._draw_rect(
+            batch, base, felt_left, felt_top,
+            felt_right - felt_left, felt_bottom - felt_top, FELT,
+        ))
+        for stripe_y in range(int(felt_top + 7), int(felt_bottom), 8):
+            objects.append(self._draw_rect(
+                batch, base, felt_left + 2, stripe_y,
+                felt_right - felt_left - 4, 1, (25, 91, 68),
+            ))
+        self._draw_rect(batch, base, felt_left + 5, felt_top + 5,
+                        felt_right - felt_left - 10,
+                        felt_bottom - felt_top - 10, FELT)
+        for px, py, dx, dy in (
+            (felt_left + 12, felt_top + 12, 1, 1),
+            (felt_right - 12, felt_top + 12, -1, 1),
+            (felt_left + 12, felt_bottom - 12, 1, -1),
+            (felt_right - 12, felt_bottom - 12, -1, -1),
+        ):
+            self._draw_rect(batch, base, min(px, px + dx * 15), py - 1,
+                            15, 2, PALE_GOLD)
+            self._draw_rect(batch, base, px - 1, min(py, py + dy * 15),
+                            2, 15, PALE_GOLD)
+
+        footer_top = self.height - 38
+        objects.append(self._draw_rect(
+            batch, base, 0, footer_top, self.width, 38, (16, 37, 45),
+        ))
+        self._draw_rect(batch, base, 0, footer_top, self.width, 1, GOLD)
+        remaining = len(self.board.tiles) if self.board else 0
+        open_tiles = len(self.board.free_positions()) if self.board else 0
+        legal_pairs = len(self.board.legal_pairs()) if self.board else 0
+        status = (f"TILES {remaining:03d}   OPEN {open_tiles:02d}   "
+                  f"PAIRS {legal_pairs:02d}")
+        self._draw_text(batch, text_group, status, 18, footer_top + 19, 9,
+                        (217, 209, 185), anchor_x="left", weight="bold")
+        right_text = self.message or "F11 FULL SCREEN  •  ESC MAP MENU"
+        self._draw_text(batch, text_group, right_text, self.width - 18,
+                        footer_top + 19, 9, (190, 205, 188),
+                        anchor_x="right")
+    def _start_map(self, name: str) -> None:
+        factory = LAYOUTS[name]
+        self.map_name = name
+        self.layout_positions = factory()
+        self.board = Board.deal(layout=factory)
+        self.selected = None
+        self._removing = None
+        self._animation_elapsed = 0.0
+        self._animation_factor = 1.0
+        self.message = f"{name} table dealt. Match free pairs."
+        self.app_view = "game"
+        self._rebuild_board_sprites()
+        self._ui_needs_rebuild = True
+        self.invalid = True
+
+    def _reshuffle(self) -> None:
+        if self.board is None or self._removing is not None:
+            return
+        try:
+            self.board.reshuffle()
+        except ValueError as error:
+            self.message = str(error)
+        else:
+            self.selected = None
+            self.message = "Tiles reshuffled. At least one legal pair is ready."
+            self._rebuild_board_sprites()
+        self._ui_needs_rebuild = True
+        self.invalid = True
+
+    def _select_tile(self, pos: Position) -> None:
+        if self.board is None or self._removing is not None:
+            return
         if not self.board.is_free(pos):
             return
-        self.selected = None if pos == self.selected else pos
-        self.draw()
+        first = self.selected
+        if first is None:
+            self.selected = pos
+            self.message = "Choose its matching free tile."
+        elif first == pos:
+            self.selected = None
+            self.message = "Selection cleared."
+        elif self.board.tiles[first].matches(self.board.tiles[pos]):
+            self.selected = None
+            self._removing = (first, pos)
+            self._animation_elapsed = 0.0
+            self._animation_factor = 1.0
+            self.message = "Pair matched."
+        else:
+            self.selected = pos
+            self.message = "No match. Selection moved to the new tile."
+        self._rebuild_board_sprites()
+        self._ui_needs_rebuild = True
+        self.invalid = True
 
-    def toggle_fullscreen(self, _event: tk.Event | None = None) -> None:
-        """Toggle borderless fullscreen mode."""
-        self.fullscreen = not self.fullscreen
-        self.root.attributes("-fullscreen", self.fullscreen)
-        self.draw()
+    def update(self, delta_time: float) -> None:
+        if self._removing is None or self.board is None:
+            return
+        self._animation_elapsed += delta_time
+        progress = min(self._animation_elapsed / self._animation_duration, 1.0)
+        eased = progress * progress * (3 - 2 * progress)
+        self._animation_factor = max(0.0, 1.0 - eased)
+        for pos in self._removing:
+            sprite = self._tile_sprites.get(pos)
+            geometry = self._base_tile_rects.get(pos)
+            if sprite is None or geometry is None:
+                continue
+            base_x, base_y, full_w, full_h, sx, sy = geometry
+            sprite.scale_x = sx * self._animation_factor
+            sprite.scale_y = sy * self._animation_factor
+            sprite.x = base_x + full_w * (1 - self._animation_factor) / 2
+            sprite.y = base_y + full_h * (1 - self._animation_factor) / 2
+            sprite.opacity = round(255 * self._animation_factor)
+        if progress >= 1.0:
+            pair = self._removing
+            self.board.remove_pair(*pair)
+            self._removing = None
+            self._animation_factor = 1.0
+            if not self.board.tiles:
+                self.message = "Table cleared! Choose another map."
+            elif not self.board.legal_pairs():
+                self.message = "No moves remain. Reshuffle the tiles."
+            else:
+                self.message = "Pair removed."
+            self._rebuild_board_sprites()
+            self._ui_needs_rebuild = True
+        self.invalid = True
 
-    def exit_fullscreen(self, _event: tk.Event | None = None) -> None:
-        """Return to the resizable window when Escape is pressed."""
-        if self.fullscreen:
-            self.fullscreen = False
-            self.root.attributes("-fullscreen", False)
-            self.draw()
+    def on_mouse_motion(self, x: int, y: int,
+                        dx: int, dy: int) -> None:
+        top_y = self.height - y
+        previous = self.hover_action
+        self.hover_action = None
+        for left, top, right, bottom, action, parameter in reversed(
+                self._hitboxes):
+            if left <= x <= right and top <= top_y <= bottom:
+                self.hover_action = (
+                    f"map:{parameter}" if action == "start" and parameter
+                    else action
+                )
+                break
+        if previous != self.hover_action:
+            self._ui_needs_rebuild = True
+            self.invalid = True
+
+    def on_mouse_press(self, x: int, y: int,
+                       button: int, modifiers: int) -> None:
+        if button != mouse.LEFT:
+            return
+        top_y = self.height - y
+        for left, top, right, bottom, action, parameter in reversed(
+                self._hitboxes):
+            if left <= x <= right and top <= top_y <= bottom:
+                if action == "start" and parameter:
+                    self._start_map(parameter)
+                elif action == "reshuffle":
+                    self._reshuffle()
+                elif action == "menu":
+                    self._show_menu()
+                elif action == "fullscreen":
+                    self._toggle_fullscreen()
+                return
+        if self.app_view != "game" or self.board is None:
+            return
+        for pos, left, top, width, height in reversed(self._tile_rects):
+            if left <= x <= left + width and top <= top_y <= top + height:
+                self._select_tile(pos)
+                return
+
+    def on_key_press(self, symbol: int, modifiers: int) -> None:
+        if symbol == key.F11:
+            self._toggle_fullscreen()
+        elif symbol == key.ESCAPE:
+            if self._is_fullscreen:
+                self._toggle_fullscreen()
+            elif self.app_view == "game":
+                self._show_menu()
+            else:
+                self.close()
+
+    def _show_menu(self) -> None:
+        self.app_view = "menu"
+        self.board = None
+        self.layout_positions = []
+        self.selected = None
+        self._removing = None
+        for sprite in self._tile_sprites.values():
+            sprite.delete()
+        self._tile_sprites.clear()
+        self._tile_rects.clear()
+        self._base_tile_rects.clear()
+        self._tile_batch = Batch()
+        self.message = "Choose a map to begin."
+        self._ui_needs_rebuild = True
+        self.invalid = True
+
+    def _toggle_fullscreen(self) -> None:
+        if self._is_fullscreen:
+            self.set_fullscreen(False)
+            self._is_fullscreen = False
+            self.set_size(*self._windowed_size)
+        else:
+            self._windowed_size = (self.width, self.height)
+            self._is_fullscreen = True
+            self.set_fullscreen(True)
+        self._ui_needs_rebuild = True
+        self.invalid = True
 
 
 def run() -> None:
-    """Start the application."""
-    root = tk.Tk()
-    App(root)
-    root.mainloop()
+    """Start the OpenGL application."""
+    App()
+    pyglet.app.run()
