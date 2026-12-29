@@ -34,6 +34,35 @@ class Board:
         random.Random(seed).shuffle(tiles)
         return cls(dict(zip(positions, tiles, strict=True)))
 
+    @classmethod
+    def deal_solvable(
+        cls,
+        seed: int | None = None,
+        layout: Callable[[], list[Position]] = turtle_layout,
+    ) -> "Board":
+        """Deal matching pairs in a sequence that can clear the layout."""
+        rng = random.Random(seed)
+        tiles = create_tile_set()
+        positions = layout()
+        if len(positions) != len(tiles) or len(set(positions)) != len(positions):
+            raise ValueError("A board layout must contain 144 unique positions.")
+
+        pairs = [tiles[index:index + 2] for index in range(0, len(tiles), 2)]
+        rng.shuffle(pairs)
+        remaining = cls(dict(zip(positions, tiles, strict=True)))
+        dealt: dict[Position, Tile] = {}
+        for first, second in pairs:
+            free = sorted(
+                remaining.free_positions(),
+                key=lambda pos: (-pos.z, pos.y, pos.x),
+            )
+            if len(free) < 2:
+                raise ValueError("This layout cannot be dealt as a solvable board.")
+            for pos, tile in zip(free[:2], (first, second), strict=True):
+                dealt[pos] = tile
+                del remaining.tiles[pos]
+        return cls(dealt)
+
     def reshuffle(self, seed: int | None = None) -> None:
         """Shuffle remaining faces in place and ensure a legal move exists."""
         free = self.free_positions()

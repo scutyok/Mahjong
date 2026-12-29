@@ -14,6 +14,7 @@ from pyglet.text import Label
 from pyglet.window import key, mouse
 
 from .board import Board
+from .game import Game
 from .layout import LAYOUTS, Position
 from .tiles import Suit, Tile
 
@@ -75,8 +76,12 @@ class App(pyglet.window.Window):
         self.app_view = "menu"
         self.map_name: str | None = None
         self.board: Board | None = None
+        self.game: Game | None = None
         self.layout_positions: list[Position] = []
         self.selected: Position | None = None
+        self._hint_pair: tuple[Position, Position] | None = None
+        self._hint_remaining = 0.0
+        self._last_status_seconds = -1
         self.message = "Choose a map to begin."
         self._is_fullscreen = False
         self.hover_action: str | None = None
@@ -84,6 +89,7 @@ class App(pyglet.window.Window):
         self._ui_batch = Batch()
         self._ui_objects: list[object] = []
         self._ui_needs_rebuild = True
+        self._overlay_batch: Batch | None = None
         self._font_cache: dict[tuple[str, int], ImageFont.ImageFont] = {}
         self._tile_texture_cache: dict[
             tuple[Suit, int, bool, bool], AbstractImage
@@ -124,6 +130,8 @@ class App(pyglet.window.Window):
         self._ui_batch.draw()
         if self.app_view == "game":
             self._tile_batch.draw()
+            if self._overlay_batch is not None:
+                self._overlay_batch.draw()
 
     def on_close(self) -> None:
         pyglet.clock.unschedule(self.update)
@@ -395,6 +403,7 @@ class App(pyglet.window.Window):
             item.delete()
         self._ui_objects.clear()
         self._ui_batch = Batch()
+        self._overlay_batch = None
 
     def _draw_button(self, batch: Batch, base: Group, text_group: Group,
                      label: str, x: float, top: float, width: float,
@@ -428,12 +437,12 @@ class App(pyglet.window.Window):
         self._draw_rect(batch, base, 28, 25, 34, 34, (23, 97, 73))
         self._draw_text(batch, text_group, "M", 45, 42, 22,
                         (245, 221, 160), family="Georgia", weight="bold")
-        self._draw_text(batch, text_group, "MAHJONG SOLITAIRE", 86, 28, 18,
+        title = "MAHJONG" if game else "MAHJONG SOLITAIRE"
+        self._draw_text(batch, text_group, title, 86, 28, 18,
                         (255, 243, 208), anchor_x="left",
                         family="Georgia", weight="bold")
         subtitle = ("THE IMPERIAL TURTLE  •  CLASSIC TABLE" if not game
-                    else f"{(self.map_name or 'MAHJONG').upper()}  •  "
-                         "MATCH FREE PAIRS")
+                    else self.message.upper()[:30])
         self._draw_text(batch, text_group, subtitle, 87, 54, 9,
                         (210, 199, 168), anchor_x="left", weight="bold")
 
@@ -571,7 +580,10 @@ class App(pyglet.window.Window):
                 item.z, item.y, item.x)):
             tile = self.board.tiles[pos]
             is_free = self.board.is_free(pos)
-            is_selected = pos == self.selected
+            is_selected = (
+                pos == self.selected
+                or (self._hint_pair is not None and pos in self._hint_pair)
+            )
             texture = self._tile_texture(tile, is_free, is_selected)
             sprite = Sprite(
                 texture,
@@ -658,103 +670,220 @@ class App(pyglet.window.Window):
             batch, base, 0, footer_top, self.width, 38, (16, 37, 45),
         ))
         self._draw_rect(batch, base, 0, footer_top, self.width, 1, GOLD)
-        remaining = len(self.board.tiles) if self.board else 0
-        open_tiles = len(self.board.free_positions()) if self.board else 0
-        legal_pairs = len(self.board.legal_pairs()) if self.board else 0
-        status = (f"TILES {remaining:03d}   OPEN {open_tiles:02d}   "
-                  f"PAIRS {legal_pairs:02d}")
+        score = self.game.score if self.game else 0
+        combo = self.game.combo if self.game else 0
+        elapsed = self.game.elapsed if self.game else 0
+        pairs_left = len(self.board.tiles) // 2 if self.board else 0
+        status = (f"SCORE {score:04d}   COMBO x{combo}   "
+                  f"TIME {elapsed // 60:02d}:{elapsed % 60:02d}   "
+                  f"PAIRS {pairs_left:02d}")
         self._draw_text(batch, text_group, status, 18, footer_top + 19, 9,
                         (217, 209, 185), anchor_x="left", weight="bold")
-        right_text = self.message or "F11 FULL SCREEN  •  ESC MAP MENU"
-        self._draw_text(batch, text_group, right_text, self.width - 18,
-                        footer_top + 19, 9, (190, 205, 188),
-                        anchor_x="right")
+        self._draw_button(
+            batch, base, text_group, "HINT",
+            self.width - 20 - 84 - 8 - 62, footer_top + 5,
+            62, 28, "hint",
+        )
+        self._draw_button(
+            batch, base, text_group, "NEW DEAL",
+            self.width - 20 - 84, footer_top + 5, 84, 28, "new_game",
+        )
+        if self.game is not None and self.game.state != "playing":
+            self._draw_end_overlay()
+
+    def _draw_end_overlay(self) -> None:
+        if self.game is None:
+            return
+        batch = Batch()
+        base, text = Group(order=0), Group(order=1)
+        shade = shapes.Rectangle(
+            0, 0, self.width, self.height,
+            color=(5, 17, 19, 190), batch=batch, group=base,
+        )
+        self._ui_objects.append(shade)
+        panel_width, panel_height = min(420, self.width - 48), 218
+        left = (self.width - panel_width) / 2
+        top = (self.height - panel_height) / 2
+        panel_shadow = self._draw_rect(
+            batch, base, left + 5, top + 6,
+            panel_width, panel_height, (8, 18, 20, 230),
+        )
+        panel_frame = self._draw_rect(
+            batch, base, left, top, panel_width, panel_height, GOLD,
+        )
+        panel = self._draw_rect(
+            batch, base, left + 4, top + 4,
+            panel_width - 8, panel_height - 8, (24, 57, 54, 255),
+        )
+        state = self.game.state
+        title = "TABLE CLEARED" if state == "won" else "NO MOVES LEFT"
+        subtitle = (
+            f"FINAL SCORE  {self.game.score}   •   TIME  "
+            f"{self.game.elapsed // 60:02d}:{self.game.elapsed % 60:02d}"
+            if state == "won"
+            else "Reshuffle the remaining tiles or start a new deal."
+        )
+        title_label = self._draw_text(
+            batch, text, title, self.width / 2, top + 55, 22,
+            (255, 239, 188), family="Georgia", weight="bold",
+        )
+        sub_label = self._draw_text(
+            batch, text, subtitle, self.width / 2, top + 99, 11,
+            (220, 215, 194),
+        )
+        self._draw_button(
+            batch, base, text, "NEW DEAL",
+            left + 24, top + 149, 106, 38, "new_game",
+        )
+        if state == "lost":
+            self._draw_button(
+                batch, base, text, "RESHUFFLE",
+                left + panel_width / 2 - 62, top + 149, 124, 38,
+                "reshuffle",
+            )
+        self._draw_button(
+            batch, base, text, "MAP MENU",
+            left + panel_width - 130, top + 149, 106, 38, "menu",
+        )
+        self._overlay_batch = batch
     def _start_map(self, name: str) -> None:
         factory = LAYOUTS[name]
         self.map_name = name
         self.layout_positions = factory()
-        self.board = Board.deal(layout=factory)
+        self.game = Game(layout=factory)
+        self.board = self.game.board
         self.selected = None
+        self._hint_pair = None
+        self._hint_remaining = 0.0
         self._removing = None
         self._animation_elapsed = 0.0
         self._animation_factor = 1.0
-        self.message = f"{name} table dealt. Match free pairs."
+        self._last_status_seconds = self.game.elapsed
+        self.message = f"{name.upper()} TABLE • MATCH FREE PAIRS"
         self.app_view = "game"
         self._rebuild_board_sprites()
         self._ui_needs_rebuild = True
         self.invalid = True
 
+    def _new_game(self) -> None:
+        if self.map_name is not None and self._removing is None:
+            self._start_map(self.map_name)
+
     def _reshuffle(self) -> None:
-        if self.board is None or self._removing is not None:
+        if self.game is None or self._removing is not None:
             return
         try:
-            self.board.reshuffle()
+            self.game.reshuffle()
         except ValueError as error:
             self.message = str(error)
         else:
             self.selected = None
-            self.message = "Tiles reshuffled. At least one legal pair is ready."
+            self._hint_pair = None
+            self._hint_remaining = 0.0
+            self.message = "TILES RESHUFFLED • A MOVE IS READY"
             self._rebuild_board_sprites()
         self._ui_needs_rebuild = True
         self.invalid = True
 
+    def _show_hint(self) -> None:
+        if self.game is None or self._removing is not None:
+            return
+        pair = self.game.hint()
+        if pair is None:
+            self.message = "NO LEGAL HINT • RESHUFFLE OR START A NEW DEAL"
+        else:
+            self.selected = None
+            self._hint_pair = pair
+            self._hint_remaining = 2.5
+            self.message = "HINT SHOWN • 20 POINT COST"
+        self._rebuild_board_sprites()
+        self._ui_needs_rebuild = True
+        self.invalid = True
+
     def _select_tile(self, pos: Position) -> None:
-        if self.board is None or self._removing is not None:
+        if (self.game is None or self.game.state != "playing"
+                or self._removing is not None):
             return
         if not self.board.is_free(pos):
             return
+        self._hint_pair = None
+        self._hint_remaining = 0.0
         first = self.selected
         if first is None:
             self.selected = pos
-            self.message = "Choose its matching free tile."
+            self.message = "CHOOSE ITS MATCHING FREE TILE"
         elif first == pos:
             self.selected = None
-            self.message = "Selection cleared."
+            self.message = "SELECTION CLEARED"
         elif self.board.tiles[first].matches(self.board.tiles[pos]):
             self.selected = None
             self._removing = (first, pos)
             self._animation_elapsed = 0.0
             self._animation_factor = 1.0
-            self.message = "Pair matched."
+            self.message = "MATCHED • ANIMATING"
         else:
             self.selected = pos
-            self.message = "No match. Selection moved to the new tile."
+            self.message = "NO MATCH • SELECTION MOVED"
         self._rebuild_board_sprites()
         self._ui_needs_rebuild = True
         self.invalid = True
 
     def update(self, delta_time: float) -> None:
-        if self._removing is None or self.board is None:
-            return
-        self._animation_elapsed += delta_time
-        progress = min(self._animation_elapsed / self._animation_duration, 1.0)
-        eased = progress * progress * (3 - 2 * progress)
-        self._animation_factor = max(0.0, 1.0 - eased)
-        for pos in self._removing:
-            sprite = self._tile_sprites.get(pos)
-            geometry = self._base_tile_rects.get(pos)
-            if sprite is None or geometry is None:
-                continue
-            base_x, base_y, full_w, full_h, sx, sy = geometry
-            sprite.scale_x = sx * self._animation_factor
-            sprite.scale_y = sy * self._animation_factor
-            sprite.x = base_x + full_w * (1 - self._animation_factor) / 2
-            sprite.y = base_y + full_h * (1 - self._animation_factor) / 2
-            sprite.opacity = round(255 * self._animation_factor)
-        if progress >= 1.0:
-            pair = self._removing
-            self.board.remove_pair(*pair)
-            self._removing = None
-            self._animation_factor = 1.0
-            if not self.board.tiles:
-                self.message = "Table cleared! Choose another map."
-            elif not self.board.legal_pairs():
-                self.message = "No moves remain. Reshuffle the tiles."
-            else:
-                self.message = "Pair removed."
-            self._rebuild_board_sprites()
-            self._ui_needs_rebuild = True
-        self.invalid = True
+        redraw = False
+        if self.game is not None:
+            elapsed = self.game.elapsed
+            if elapsed != self._last_status_seconds:
+                self._last_status_seconds = elapsed
+                self._ui_needs_rebuild = True
+                redraw = True
+
+        if self._hint_pair is not None:
+            self._hint_remaining -= delta_time
+            if self._hint_remaining <= 0:
+                self._hint_pair = None
+                self._rebuild_board_sprites()
+                self._ui_needs_rebuild = True
+                redraw = True
+
+        if self._removing is not None and self.game is not None:
+            self._animation_elapsed += delta_time
+            progress = min(
+                self._animation_elapsed / self._animation_duration, 1.0)
+            eased = progress * progress * (3 - 2 * progress)
+            self._animation_factor = max(0.0, 1.0 - eased)
+            for pos in self._removing:
+                sprite = self._tile_sprites.get(pos)
+                geometry = self._base_tile_rects.get(pos)
+                if sprite is None or geometry is None:
+                    continue
+                base_x, base_y, full_w, full_h, sx, sy = geometry
+                sprite.scale_x = sx * self._animation_factor
+                sprite.scale_y = sy * self._animation_factor
+                sprite.x = base_x + full_w * (1 - self._animation_factor) / 2
+                sprite.y = base_y + full_h * (1 - self._animation_factor) / 2
+                sprite.opacity = round(255 * self._animation_factor)
+            if progress >= 1.0:
+                pair = self._removing
+                score_before = self.game.score
+                self.game.match(*pair)
+                self._removing = None
+                self._animation_factor = 1.0
+                if self.game.state == "won":
+                    self.message = f"TABLE CLEARED • +{self.game.score - score_before}"
+                elif self.game.state == "lost":
+                    self.message = "NO MOVES • RESHUFFLE OR START A NEW DEAL"
+                else:
+                    self.message = (
+                        f"COMBO x{self.game.combo} • "
+                        f"+{self.game.score - score_before}"
+                    )
+                self._rebuild_board_sprites()
+                self._ui_needs_rebuild = True
+                redraw = True
+            redraw = True
+
+        if redraw:
+            self.invalid = True
 
     def on_mouse_motion(self, x: int, y: int,
                         dx: int, dy: int) -> None:
@@ -785,6 +914,10 @@ class App(pyglet.window.Window):
                     self._start_map(parameter)
                 elif action == "reshuffle":
                     self._reshuffle()
+                elif action == "hint":
+                    self._show_hint()
+                elif action == "new_game":
+                    self._new_game()
                 elif action == "menu":
                     self._show_menu()
                 elif action == "fullscreen":
@@ -800,6 +933,10 @@ class App(pyglet.window.Window):
     def on_key_press(self, symbol: int, modifiers: int) -> None:
         if symbol == key.F11:
             self._toggle_fullscreen()
+        elif symbol == key.H and self.app_view == "game":
+            self._show_hint()
+        elif symbol == key.N and self.app_view == "game":
+            self._new_game()
         elif symbol == key.ESCAPE:
             if self._is_fullscreen:
                 self._toggle_fullscreen()
@@ -811,8 +948,11 @@ class App(pyglet.window.Window):
     def _show_menu(self) -> None:
         self.app_view = "menu"
         self.board = None
+        self.game = None
         self.layout_positions = []
         self.selected = None
+        self._hint_pair = None
+        self._hint_remaining = 0.0
         self._removing = None
         for sprite in self._tile_sprites.values():
             sprite.delete()
